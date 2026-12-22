@@ -343,7 +343,10 @@ total, and the date range. It then prints per-user,
 per-project and per-client tables ranked riskiest first
 (entries, hours, billable share, amount, errors, warnings,
 a risk score of 10 per error and 2 per warning, and a
-risk band), weekly totals per user and ISO week busiest
+risk band), a per-tag table ranked by hours descending
+(entries, hours, billable share and amount, where an entry
+with several tags counts toward each of them), weekly
+totals per user and ISO week busiest
 first, findings by code, and every finding grouped by
 code with its row number. The health score is
 `100 - (100 * errors + 20 * warnings) // rows`, floored

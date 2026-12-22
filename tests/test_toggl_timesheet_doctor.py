@@ -1162,5 +1162,102 @@ class ExampleTests(unittest.TestCase):
         self.assertIn("Health score: 44/100", out)
 
 
+def run_tag_cli(text, *args):
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False,
+            encoding="utf-8", newline="") as handle:
+        handle.write(text)
+        path = handle.name
+    out = io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = doctor.main([path, "--as-of",
+                                AS_OF.isoformat()] + list(args))
+    finally:
+        os.unlink(path)
+    return code, out.getvalue()
+
+
+class PerTagReportTests(unittest.TestCase):
+    ROWS = [
+        {"Description": "Two tags", "Tags": "dev; rework",
+         "Start time": "09:00:00", "End time": "11:00:00",
+         "Duration": "02:00:00", "Billable": "Yes",
+         "Amount (USD)": "200.00"},
+        {"Description": "Rework only", "Tags": "rework",
+         "Start time": "13:00:00", "End time": "14:00:00",
+         "Duration": "01:00:00", "Billable": "No",
+         "Amount (USD)": ""},
+        {"Description": "Design", "Tags": "design",
+         "Start time": "14:00:00", "End time": "14:30:00",
+         "Duration": "00:30:00", "Billable": "Yes",
+         "Amount (USD)": "50.00"},
+        {"Description": "No tags", "Tags": "",
+         "Start time": "15:00:00", "End time": "16:00:00",
+         "Duration": "01:00:00", "Billable": "Yes",
+         "Amount (USD)": "100.00"},
+    ]
+
+    def per_tag(self, text):
+        _code, out = run_tag_cli(text, "--format", "json")
+        return json.loads(out)["summary"]["per_tag"]
+
+    def test_two_tag_entry_counts_toward_both(self):
+        rows = self.per_tag(make_csv(self.ROWS))
+        self.assertEqual([r["tag"] for r in rows],
+                         ["rework", "dev", "design"])
+        by_tag = {r["tag"]: r for r in rows}
+        self.assertEqual(by_tag["rework"], {
+            "tag": "rework", "entries": 2, "hours": "3.00",
+            "seconds": 10800, "billable_hours": "2.00",
+            "billable_share_percent": 66.7,
+            "amount": "200.00"})
+        self.assertEqual(by_tag["dev"]["entries"], 1)
+        self.assertEqual(by_tag["dev"]["hours"], "2.00")
+        self.assertEqual(by_tag["dev"]["amount"], "200.00")
+        self.assertEqual(by_tag["design"]["hours"], "0.50")
+        self.assertEqual(by_tag["design"]["amount"], "50.00")
+
+    def test_repeated_tag_on_one_entry_counts_once(self):
+        rows = self.per_tag(make_csv([{"Tags": "dev, dev"}]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["entries"], 1)
+
+    def test_text_report_lists_tags_by_hours(self):
+        _code, out = run_tag_cli(make_csv(self.ROWS))
+        self.assertIn("Per-tag table (most hours first; an "
+                      "entry with several tags counts toward "
+                      "each):", out)
+        table = out.split("Per-tag table", 1)[1]
+        order = [table.index(tag)
+                 for tag in ("rework", "dev", "design")]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(
+            table, r"rework\s+2\s+3\.00\s+66\.7\s+200\.00")
+
+    def test_export_without_tags_column(self):
+        header = [name for name in HEADER if name != "Tags"]
+        text = make_csv(self.ROWS, header=header)
+        self.assertEqual(self.per_tag(text), [])
+        _code, out = run_tag_cli(text)
+        self.assertNotIn("Per-tag table", out)
+
+    def test_bundled_examples_have_per_tag_blocks(self):
+        examples = os.path.join(os.path.dirname(__file__),
+                                "..", "examples")
+        for name in ("clean.csv", "sample.csv",
+                     "warnings-only.csv"):
+            out = io.StringIO()
+            with redirect_stdout(out), \
+                    redirect_stderr(io.StringIO()):
+                doctor.main([os.path.join(examples, name),
+                             "--format", "json"])
+            summary = json.loads(out.getvalue())["summary"]
+            self.assertTrue(summary["per_tag"], name)
+            seconds = [r["seconds"] for r in summary["per_tag"]]
+            self.assertEqual(seconds, sorted(seconds,
+                                             reverse=True))
+
+
 if __name__ == "__main__":
     unittest.main()

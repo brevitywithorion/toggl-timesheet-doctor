@@ -1196,6 +1196,47 @@ def _group_summary(entries, findings, key_name, key_fn):
     return result
 
 
+def _tag_summary(entries):
+    """Per-tag entries, hours, billable share and amount.
+
+    An entry with several tags counts toward each of them, and a tag
+    repeated on one entry counts once. Ranked by hours descending.
+    """
+    groups = {}
+    for entry in entries:
+        secs = _valid_seconds(entry)
+        for tag in dict.fromkeys(entry.tags):
+            bucket = groups.setdefault(tag, {
+                "tag": tag, "entries": 0, "seconds": 0.0,
+                "billable_seconds": 0.0, "amount": ZERO,
+            })
+            bucket["entries"] += 1
+            if secs:
+                bucket["seconds"] += secs
+                if entry.billable is True:
+                    bucket["billable_seconds"] += secs
+            if entry.amount is not None:
+                bucket["amount"] += entry.amount
+    result = []
+    for bucket in groups.values():
+        share = None
+        if bucket["seconds"] > 0:
+            share = round(bucket["billable_seconds"]
+                          / bucket["seconds"] * 100, 1)
+        result.append({
+            "tag": bucket["tag"],
+            "entries": bucket["entries"],
+            "hours": hours_text(bucket["seconds"]),
+            "seconds": int(round(bucket["seconds"])),
+            "billable_hours": hours_text(
+                bucket["billable_seconds"]),
+            "billable_share_percent": share,
+            "amount": money_text(bucket["amount"]),
+        })
+    result.sort(key=lambda item: (-item["seconds"], item["tag"]))
+    return result
+
+
 def summarize(entries, findings):
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings
@@ -1261,6 +1302,7 @@ def summarize(entries, findings):
             lambda e: e.project),
         "per_client": _group_summary(
             entries, findings, "client", lambda e: e.client),
+        "per_tag": _tag_summary(entries),
         "weekly": weekly_rows,
     }
 
@@ -1350,6 +1392,23 @@ def render_text(summary, findings, opts, as_of):
                    item["amount"], item["errors"],
                    item["warnings"], item["score"],
                    item["risk"]))
+    if summary["per_tag"]:
+        lines.append("")
+        lines.append(
+            "Per-tag table (most hours first; an entry with "
+            "several tags counts toward each):")
+        lines.append(
+            "%-24s %7s %8s %8s %10s"
+            % ("tag", "entries", "hours", "bill %", "amount"))
+        for item in summary["per_tag"]:
+            share = item["billable_share_percent"]
+            lines.append(
+                "%-24s %7d %8s %8s %10s"
+                % (item["tag"][:24], item["entries"],
+                   item["hours"],
+                   ("%.1f" % share) if share is not None
+                   else "-",
+                   item["amount"]))
     if summary["weekly"]:
         lines.append("")
         lines.append("Weekly totals (busiest first):")
