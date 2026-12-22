@@ -1399,7 +1399,144 @@ def render_text(summary, findings, opts, as_of):
     return "\n".join(lines) + "\n"
 
 
-def render_json(summary, findings, as_of):
+def _diff_key(entry):
+    start = entry.start.isoformat() if entry.start else None
+    return (entry.user, start, entry.description)
+
+
+def _entry_seconds(entry):
+    secs = entry.seconds
+    return None if secs is None else int(round(secs))
+
+
+def _diff_side(entry):
+    secs = _entry_seconds(entry)
+    return {
+        "row": entry.row,
+        "user": entry.user or None,
+        "start": entry.start.isoformat() if entry.start else None,
+        "project": entry.project or None,
+        "description": entry.description or None,
+        "duration": duration_text(secs) if secs is not None
+        else None,
+        "seconds": secs,
+        "billable": entry.billable,
+    }
+
+
+def diff_entries(old_entries, new_entries):
+    """Compare two exports.
+
+    Entries are matched on user, start and description. Within
+    a match, pairs with the same project are paired first, so a
+    project change shows up as a change rather than as a
+    removal plus an addition.
+    """
+    old_groups = defaultdict(list)
+    new_groups = defaultdict(list)
+    for entry in old_entries:
+        old_groups[_diff_key(entry)].append(entry)
+    for entry in new_entries:
+        new_groups[_diff_key(entry)].append(entry)
+    added, removed, changed = [], [], []
+    unchanged = 0
+    keys = list(old_groups) + [k for k in new_groups
+                               if k not in old_groups]
+    for key in keys:
+        olds = list(old_groups.get(key, []))
+        news = list(new_groups.get(key, []))
+        pairs = []
+        for old in list(olds):
+            same = next((n for n in news
+                         if n.project == old.project), None)
+            if same is not None:
+                pairs.append((old, same))
+                olds.remove(old)
+                news.remove(same)
+        while olds and news:
+            pairs.append((olds.pop(0), news.pop(0)))
+        for old, new in pairs:
+            fields = {}
+            if _entry_seconds(old) != _entry_seconds(new):
+                fields["duration"] = {
+                    "old": _diff_side(old)["duration"],
+                    "new": _diff_side(new)["duration"],
+                    "old_seconds": _entry_seconds(old),
+                    "new_seconds": _entry_seconds(new),
+                }
+            if old.project != new.project:
+                fields["project"] = {"old": old.project or None,
+                                     "new": new.project or None}
+            if old.billable != new.billable:
+                fields["billable"] = {"old": old.billable,
+                                      "new": new.billable}
+            if fields:
+                item = _diff_side(new)
+                item["changes"] = fields
+                changed.append(item)
+            else:
+                unchanged += 1
+        removed.extend(_diff_side(e) for e in olds)
+        added.extend(_diff_side(e) for e in news)
+    def order(item):
+        return (item["user"] or "", item["start"] or "",
+                item["row"])
+    for group in (added, removed, changed):
+        group.sort(key=order)
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+    }
+
+
+def _diff_label(item):
+    return "%s  %s  %s  %s" % (
+        item["user"] or "-", item["start"] or "-",
+        item["project"] or "-", item["description"] or "-")
+
+
+def render_diff_text(diff):
+    lines = ["", "Diff against the old export:",
+             "  Added: %d  Removed: %d  Changed: %d  "
+             "Unchanged: %d"
+             % (len(diff["added"]), len(diff["removed"]),
+                len(diff["changed"]), diff["unchanged"])]
+    if diff["added"]:
+        lines.append("  Added entries:")
+        for item in diff["added"]:
+            lines.append("    + %s  %s"
+                         % (_diff_label(item),
+                            item["duration"] or "-"))
+    if diff["removed"]:
+        lines.append("  Removed entries:")
+        for item in diff["removed"]:
+            lines.append("    - %s  %s"
+                         % (_diff_label(item),
+                            item["duration"] or "-"))
+    if diff["changed"]:
+        lines.append("  Changed entries:")
+        for item in diff["changed"]:
+            parts = []
+            for name, change in item["changes"].items():
+                old = change["old"]
+                new = change["new"]
+                parts.append("%s %s -> %s" % (
+                    name,
+                    "-" if old is None else
+                    ("yes" if old is True else
+                     "no" if old is False else old),
+                    "-" if new is None else
+                    ("yes" if new is True else
+                     "no" if new is False else new)))
+            lines.append("    ~ %s  (%s)"
+                         % (_diff_label(item),
+                            "; ".join(parts)))
+    return "\n".join(lines) + "\n"
+
+
+def render_json(summary, findings, as_of, diff=None):
     payload = {
         "tool": "toggl-timesheet-doctor",
         "version": VERSION,
@@ -1415,6 +1552,8 @@ def render_json(summary, findings, as_of):
             "message": f.message,
         } for f in findings],
     }
+    if diff is not None:
+        payload["diff"] = diff
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -1520,6 +1659,11 @@ def build_parser():
         help="date to judge future entries and running "
              "timers against, for example 2026-12-21 "
              "(default: today)")
+    parser.add_argument(
+        "--diff", metavar="OLD.csv", default=None,
+        help="compare against an older export of the same "
+             "period and report added, removed and changed "
+             "entries")
     parser.add_argument("--json", action="store_true",
                         help="emit JSON instead of text")
     parser.add_argument("--check", action="store_true",
@@ -1619,15 +1763,27 @@ def main(argv=None):
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
+    diff = None
+    if args.diff is not None:
+        try:
+            old_entries, _old_findings, _old_present = \
+                parse_entries(args.diff)
+        except (OSError, ValueError) as exc:
+            print("error: --diff %s: %s"
+                  % (args.diff, exc), file=sys.stderr)
+            return 2
+        diff = diff_entries(old_entries, entries)
     findings.extend(audit(entries, as_of, opts))
     summary = summarize(entries, findings)
     report_format = "json" if args.json else args.format
     if report_format == "json":
-        report = render_json(summary, findings, as_of)
+        report = render_json(summary, findings, as_of, diff)
     elif report_format == "csv":
         report = render_csv(findings)
     else:
         report = render_text(summary, findings, opts, as_of)
+        if diff is not None:
+            report += render_diff_text(diff)
     if args.out is not None:
         try:
             with open(args.out, "w", encoding="utf-8") as fh:

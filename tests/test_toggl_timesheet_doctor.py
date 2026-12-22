@@ -1162,5 +1162,126 @@ class ExampleTests(unittest.TestCase):
         self.assertIn("Health score: 44/100", out)
 
 
+class DiffModeTests(unittest.TestCase):
+    def write(self, text):
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8")
+        handle.write(text)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def run_diff(self, old_text, new_text, *args):
+        old = self.write(old_text)
+        new = self.write(new_text)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = doctor.main([new, "--diff", old, "--as-of",
+                                AS_OF.isoformat()] + list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    OLD = [
+        {"Description": "Kept", "Start time": "09:00:00"},
+        {"Description": "Longer", "Start time": "10:00:00",
+         "End time": "11:00:00", "Duration": "01:00:00"},
+        {"Description": "Moved", "Start time": "12:00:00",
+         "Project": "Website Redesign"},
+        {"Description": "Billed", "Start time": "14:00:00",
+         "Billable": "No"},
+        {"Description": "Gone", "Start time": "16:00:00"},
+    ]
+    NEW = [
+        {"Description": "Kept", "Start time": "09:00:00"},
+        {"Description": "Longer", "Start time": "10:00:00",
+         "End time": "11:30:00", "Duration": "01:30:00"},
+        {"Description": "Moved", "Start time": "12:00:00",
+         "Project": "Mobile App"},
+        {"Description": "Billed", "Start time": "14:00:00",
+         "Billable": "Yes"},
+        {"Description": "Fresh", "Start time": "17:00:00"},
+    ]
+
+    def diff_json(self, old_rows, new_rows):
+        _code, out, _err = self.run_diff(
+            make_csv(old_rows), make_csv(new_rows),
+            "--format", "json")
+        return json.loads(out)["diff"]
+
+    def test_added_removed_changed_unchanged(self):
+        diff = self.diff_json(self.OLD, self.NEW)
+        self.assertEqual(
+            [e["description"] for e in diff["added"]], ["Fresh"])
+        self.assertEqual(
+            [e["description"] for e in diff["removed"]], ["Gone"])
+        self.assertEqual(diff["unchanged"], 1)
+        changed = {e["description"]: e["changes"]
+                   for e in diff["changed"]}
+        self.assertEqual(sorted(changed),
+                         ["Billed", "Longer", "Moved"])
+        self.assertEqual(changed["Longer"]["duration"]["old"],
+                         "1:00:00")
+        self.assertEqual(changed["Longer"]["duration"]["new"],
+                         "1:30:00")
+        self.assertEqual(changed["Longer"]["duration"]
+                         ["new_seconds"], 5400)
+        self.assertEqual(changed["Moved"]["project"], {
+            "old": "Website Redesign", "new": "Mobile App"})
+        self.assertEqual(changed["Billed"]["billable"],
+                         {"old": False, "new": True})
+
+    def test_identical_exports_have_no_differences(self):
+        diff = self.diff_json(self.OLD, self.OLD)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(diff["changed"], [])
+        self.assertEqual(diff["unchanged"], len(self.OLD))
+
+    def test_text_report_appends_diff_section(self):
+        _code, out, _err = self.run_diff(
+            make_csv(self.OLD), make_csv(self.NEW))
+        self.assertIn("Diff against the old export:", out)
+        self.assertIn("Added: 1  Removed: 1  Changed: 3  "
+                      "Unchanged: 1", out)
+        self.assertIn("duration 1:00:00 -> 1:30:00", out)
+        self.assertIn("billable no -> yes", out)
+        self.assertIn(
+            "project Website Redesign -> Mobile App", out)
+
+    def test_messy_sample_against_clean_example(self):
+        examples = os.path.join(os.path.dirname(__file__),
+                                "..", "examples")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            doctor.main([os.path.join(examples, "clean.csv"),
+                         "--diff",
+                         os.path.join(examples, "sample.csv"),
+                         "--format", "json"])
+        diff = json.loads(out.getvalue())["diff"]
+        self.assertTrue(diff["added"])
+        self.assertTrue(diff["removed"])
+        self.assertEqual(len(diff["changed"]), 1)
+        self.assertIn("duration", diff["changed"][0]["changes"])
+
+    def test_missing_old_file_exits_two(self):
+        new = self.write(make_csv([{}]))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = doctor.main([new, "--diff",
+                                "/nonexistent/old.csv"])
+        self.assertEqual(code, 2)
+        self.assertIn("--diff", err.getvalue())
+
+    def test_without_diff_output_has_no_diff_block(self):
+        path = self.write(make_csv(self.NEW))
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            doctor.main([path, "--format", "json"])
+        self.assertNotIn("diff", json.loads(out.getvalue()))
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            doctor.main([path])
+        self.assertNotIn("Diff against", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

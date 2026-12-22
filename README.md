@@ -146,6 +146,7 @@ cat detailed-report.csv | python3 toggl_timesheet_doctor.py -
 | `--verbose` | off | Show every finding, not just examples |
 | `--max-examples N` | `5` | Example findings per check code in text mode |
 | `--out FILE` | stdout | Write the report to a file |
+| `--diff OLD.csv` | off | Compare against an older export: entries added, removed, and changed in duration, project or billable flag |
 
 Exit codes: 0 clean at the fail level, 1 findings at or
 above the fail level, 2 file or usage error (missing
